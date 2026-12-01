@@ -1,0 +1,18 @@
+[Unit]
+Description=WizardScan RecordBot - pre-builds channel records (text + video)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/recordbot
+ExecStart=/opt/bot/venv/bin/python /opt/recordbot/recordbot.py
+Restart=always
+RestartSec=10
+Environment=RECORDBOT_DATA_DIR=/opt/bot/data
+Environment=RECORDBOT_PIECES_DIR=/opt/recordbot
+Environment=RECORDBOT_OUT_DIR=/opt/recordbot/out
+Environment=RECORDBOT_HEARTBEAT=/opt/recordbot/heartbeat.json
+Environment=RECORDBOT_REFRESH_SECONDS=30
+
+[Install]
+WantedBy=multi-user.target
