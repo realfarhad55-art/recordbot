@@ -90,7 +90,8 @@ def build_history_video(*, channel, points=0, max_points=100, total_calls=0, alp
                         avatar_path=None, out_path=None, title="CALLS HISTORY", footer=None):
     os.makedirs(OUT_DIR, exist_ok=True)
     out_path = out_path or os.path.join(OUT_DIR, f"hist_{int(time.time()*1000)}.mp4")
-    handle = "@" + str(channel).lstrip("@")
+    _hv = str(channel).lstrip("@")
+    handle = "@" + (_hv[:1].upper() + _hv[1:] if _hv else _hv)  # DEC05: first letter capital
     bg = _background()
     AV, CX, CY = 190, 215, 296          # avatar diameter / centre
     av = _avatar(avatar_path, channel, AV)
