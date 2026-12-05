@@ -41,6 +41,7 @@ points_banner.py + Poppins fonts) live in PIECES_DIR and are loaded from
 there - keep them in sync with the live bot files.
 """
 import asyncio
+import gc
 import hashlib
 import json
 import logging
@@ -50,7 +51,13 @@ import sys
 import time
 from datetime import datetime
 
-MARKER = "RECORDBOT_DEC01"
+MARKER = "RECORDBOT_PERM_DEC04"
+# PERM_DEC04: never-delete video. A failed render keeps the old video.mp4
+# and marks video_failed so the next cycle retries only the video.
+# Videos are budgeted per cycle (overview first) so a cycle cannot
+# monopolise the CPU for 60 min.
+MAX_VIDEOS_PER_CYCLE = int(os.environ.get(
+    "RECORDBOT_MAX_VIDEOS_PER_CYCLE", "12"))
 
 DATA_DIR = os.environ.get("RECORDBOT_DATA_DIR", "/opt/bot/data")
 PIECES_DIR = os.environ.get(
@@ -58,6 +65,23 @@ PIECES_DIR = os.environ.get(
     os.path.dirname(os.path.abspath(__file__)))
 OUT_DIR = os.environ.get("RECORDBOT_OUT_DIR", "/opt/recordbot/out")
 REFRESH_SECONDS = int(os.environ.get("RECORDBOT_REFRESH_SECONDS", "30"))
+
+# DEC05 memory fix: the process leaks (~40MB/min — exec'd pieces + PIL video
+# frames are never fully freed). Instead of growing to 10GB+, exit cleanly
+# after a cycle once RSS passes the cap; systemd Restart=always brings it
+# back in 10s and the on-disk cache keeps serving records meanwhile.
+RECORDBOT_MAX_RSS_MB = int(os.environ.get("RECORDBOT_MAX_RSS_MB", "2048"))
+
+
+def _self_rss_mb():
+    try:
+        with open("/proc/self/status") as _f:
+            for _line in _f:
+                if _line.startswith("VmRSS:"):
+                    return int(_line.split()[1]) / 1024
+    except Exception:
+        pass
+    return 0.0
 HEARTBEAT_FILE = os.environ.get(
     "RECORDBOT_HEARTBEAT", "/opt/recordbot/heartbeat.json")
 
@@ -164,9 +188,66 @@ def _write(path, text):
     os.replace(tmp, path)
 
 
-async def build_view(ns, channel, calls, kind, days):
+async def _render_view_video(ns, channel, calls, kind, days):
+    """Render one view's video. Returns (video_path_or_None, seconds, failed).
+    Never deletes anything. Caller decides what to do with the result."""
+    use = calls if kind == "top" else ns["apply_record_retention"](calls)
+    vcalls = ([c for c in use
+               if ns["_call_peak_x"](c) >= ns["RECORD_TOP_MIN_X"]]
+              if kind == "top" else use)
+    # PERM_DEC04: record_video_data() returns None when there is
+    # legitimately nothing to show (e.g. no calls in the last N days
+    # for a period view). That is NOT a render failure — text-only is
+    # correct, and it must not be counted as failed or retried.
+    if ns["record_video_data"](channel, vcalls, kind, days) is None:
+        return None, 0.0, False
+    t0 = time.time()
+    try:
+        video_path = await ns["_make_record_video"](
+            channel, vcalls, kind, days)
+    except Exception as e:
+        log.warning("record video @%s (%s) failed: %s", channel, kind, e)
+        return None, time.time() - t0, True
+    if not video_path or not os.path.exists(video_path):
+        log.warning("record video @%s (%s) failed: no output file",
+                    channel, kind)
+        return None, time.time() - t0, True
+    return video_path, time.time() - t0, False
+
+
+def _install_video(vdir, video_path):
+    """Atomically replace video.mp4 with a freshly rendered video.
+    On any error the old video.mp4 is left untouched."""
+    tmp = os.path.join(vdir, "video.mp4.tmp.%d" % os.getpid())
+    try:
+        shutil.copyfile(video_path, tmp)
+        os.replace(tmp, os.path.join(vdir, "video.mp4"))
+        return True
+    except Exception as e:
+        log.warning("install video failed: %s", e)
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        return False
+    finally:
+        try:
+            os.remove(video_path)
+        except Exception:
+            pass
+
+
+async def build_view(ns, channel, calls, kind, days, render_video=True):
     """Mirror send_record()'s logic, but write files instead of sending.
-    Returns (meta_dict, video_render_seconds)."""
+    Returns (meta_dict, video_render_seconds).
+    PERM_DEC04: a failed render NEVER deletes the old video.mp4.
+    has_video is kept from the old meta on failure, and video_failed=True
+    is recorded so the next cycle retries only the video."""
+    vdir = _view_dir(channel, kind, days)
+    old_meta = _read_meta(channel, kind, days) or {}
+    old_has_video = bool(old_meta.get("has_video")) and os.path.exists(
+        os.path.join(vdir, "video.mp4"))
     use = calls if kind == "top" else ns["apply_record_retention"](calls)
     head, title, rows = ns["_record_parts"](channel, use, kind, days)
     if kind == "overview" and rows:
@@ -179,25 +260,28 @@ async def build_view(ns, channel, calls, kind, days):
     rest_pages = ns["_paginate"]("", rest) if rest else []
     video_path = None
     video_seconds = 0.0
-    if rows:
-        vcalls = ([c for c in use
-                   if ns["_call_peak_x"](c) >= ns["RECORD_TOP_MIN_X"]]
-                  if kind == "top" else use)
-        t0 = time.time()
-        try:
-            video_path = await ns["_make_record_video"](
-                channel, vcalls, kind, days)
-        except Exception as e:
-            log.warning("record video @%s (%s) failed: %s", channel, kind, e)
-            video_path = None
-        video_seconds = time.time() - t0
+    video_failed = False
+    if rows and render_video:
+        video_path, video_seconds, video_failed = await _render_view_video(
+            ns, channel, calls, kind, days)
+    elif rows and not render_video:
+        # Video deferred by budget (overview-first / lazy period-top):
+        # keep old video, mark failed so the next cycle retries it.
+        video_failed = True
     if video_path:
+        if _install_video(vdir, video_path):
+            has_video = True
+            video_failed = False
+        else:
+            has_video = old_has_video
+            video_failed = True
         pages = rest_pages
-        has_video = True
     else:
-        pages = ns["_paginate"](head + title, rows) or [head]
-        has_video = False
-    vdir = _view_dir(channel, kind, days)
+        # No new video: serve the old one if it exists, else text only.
+        # NEVER delete the old video.mp4 here.
+        pages = rest_pages if old_has_video else (
+            ns["_paginate"](head + title, rows) or [head])
+        has_video = old_has_video
     os.makedirs(vdir, exist_ok=True)
     _write(os.path.join(vdir, "cap.html"), cap)
     for i, p in enumerate(pages, 1):
@@ -207,35 +291,84 @@ async def build_view(ns, channel, calls, kind, days):
     while os.path.exists(os.path.join(vdir, "page_%d.html" % i)):
         os.remove(os.path.join(vdir, "page_%d.html" % i))
         i += 1
-    if video_path and os.path.exists(video_path):
-        shutil.copyfile(video_path, os.path.join(vdir, "video.mp4"))
-        try:
-            os.remove(video_path)
-        except Exception:
-            pass
-    elif os.path.exists(os.path.join(vdir, "video.mp4")):
-        os.remove(os.path.join(vdir, "video.mp4"))
     meta = {
         "channel": channel, "kind": kind, "days": days,
         "built_at": datetime.utcnow().isoformat() + "Z",
         "calls_total": len(calls), "calls_shown": len(rows),
         "pages": len(pages), "has_video": has_video,
+        "video_failed": bool(video_failed and rows),
         "video_seconds": round(video_seconds, 1),
     }
+    # Preserve fingerprint if present (cycle() stamps it separately).
+    if old_meta.get("fingerprint"):
+        meta["fingerprint"] = old_meta["fingerprint"]
     _write(os.path.join(vdir, "meta.json"), json.dumps(meta, indent=2))
     return meta, video_seconds
 
 
-async def build_channel(ns, channel, calls):
-    """Build all 6 views for one channel. Returns (views_built, video_seconds)."""
-    total_video = 0.0
+async def _retry_failed_videos(ns, channel, calls):
+    """Retry only the views whose video failed / is missing.
+    Returns (videos_rendered, videos_failed)."""
+    rendered = 0
+    failed = 0
     for kind, days in VIEWS:
+        meta = _read_meta(channel, kind, days) or {}
+        if meta.get("video_failed") or not meta.get("has_video"):
+            try:
+                vpath, vs, vfailed = await _render_view_video(
+                    ns, channel, calls, kind, days)
+                if vpath and _install_video(_view_dir(channel, kind, days), vpath):
+                    meta["has_video"] = True
+                    meta["video_failed"] = False
+                    meta["built_at"] = datetime.utcnow().isoformat() + "Z"
+                    meta["video_seconds"] = round(vs, 1)
+                    _write(os.path.join(_view_dir(channel, kind, days), "meta.json"),
+                           json.dumps(meta, indent=2))
+                    rendered += 1
+                elif not vfailed:
+                    # PERM_DEC04: no video to show for this view (empty
+                    # period) — not a failure, do not count or retry.
+                    meta["video_failed"] = False
+                    _write(os.path.join(_view_dir(channel, kind, days), "meta.json"),
+                           json.dumps(meta, indent=2))
+                else:
+                    meta["video_failed"] = True
+                    _write(os.path.join(_view_dir(channel, kind, days), "meta.json"),
+                           json.dumps(meta, indent=2))
+                    failed += 1
+            except Exception as e:
+                log.warning("retry video @%s %s/%s failed: %s", channel, kind, days, e)
+                failed += 1
+    return rendered, failed
+
+
+async def build_channel(ns, channel, calls, views=None, budget=None):
+    """Build the given views for one channel.
+    Returns (views_built, video_seconds, videos_rendered, videos_failed).
+    budget is a mutable [remaining_videos] list; when exhausted, video
+    rendering is deferred (old video kept, video_failed set)."""
+    total_video = 0.0
+    rendered = 0
+    failed = 0
+    for kind, days in (views or VIEWS):
         try:
-            _meta, vs = await build_view(ns, channel, calls, kind, days)
+            render_video = True
+            if budget is not None and budget[0] <= 0:
+                render_video = False
+            meta, vs = await build_view(
+                ns, channel, calls, kind, days, render_video=render_video)
             total_video += vs
+            if meta.get("video_failed"):
+                failed += 1
+            elif vs > 0:
+                rendered += 1
+                if budget is not None:
+                    budget[0] -= 1
         except Exception as e:
             log.warning("record view @%s %s/%s failed: %s", channel, kind, days, e)
-    return len(VIEWS), total_video
+            failed += 1
+    gc.collect()
+    return len(views or VIEWS), total_video, rendered, failed
 
 
 def _touch_channel(channel):
@@ -291,7 +424,12 @@ async def cycle():
                        for c in tracked.values() if c.get("channel")})
     rebuilt = 0
     videos = 0
+    videos_failed = 0
     video_seconds = 0.0
+    # Collect changed channels first, so overview (the view users
+    # actually open) is built for ALL of them before period/top videos
+    # consume the per-cycle video budget.
+    changed = []
     for channel in channels:
         try:
             calls = ns["get_call_history"](channel)
@@ -305,31 +443,98 @@ async def cycle():
             fp = None
         old = _read_meta(channel, "overview", 0)
         if fp and old and old.get("fingerprint") == fp:
-            _touch_channel(channel)  # unchanged - keep cache timestamp fresh
-            continue  # unchanged - cache stays
-        try:
-            _n, vs = await build_channel(ns, channel, calls)
-            video_seconds += vs
-            if vs > 0:
-                videos += 1
-            # stamp the fingerprint on every view's meta
+            # Unchanged text, but a video may have failed earlier:
+            # retry only the video instead of treating it as done.
+            needs_video = False
             for kind, days in VIEWS:
-                mp = os.path.join(_view_dir(channel, kind, days), "meta.json")
+                m = _read_meta(channel, kind, days) or {}
+                if m.get("video_failed") or not m.get("has_video"):
+                    needs_video = True
+                    break
+            if needs_video:
                 try:
-                    with open(mp, encoding="utf-8") as f:
-                        m = json.load(f)
-                    m["fingerprint"] = fp
-                    _write(mp, json.dumps(m, indent=2))
-                except Exception:
-                    pass
+                    r, f = await _retry_failed_videos(ns, channel, calls)
+                    videos += r
+                    videos_failed += f
+                    log.info("record video retry @%s rendered=%d failed=%d",
+                             channel, r, f)
+                except Exception as e:
+                    log.warning("video retry @%s failed: %s", channel, e)
+            else:
+                _touch_channel(channel)  # unchanged - keep cache fresh
+            continue
+        changed.append((channel, calls, fp))
+    # WATCH_DEC04: rotate the changed list each cycle so the 12-video
+    # budget is not always consumed by the same alphabetical head.
+    # Without this, late-alphabet channels never get a fresh overview
+    # video (69/94 stale, median 5.8h, worst 85h) because fingerprints
+    # are never stamped while period/top videos stay deferred.
+    if changed:
+        try:
+            _off = int(open(os.path.join(OUT_DIR, ".rotate_offset")).read().strip() or 0)
+        except Exception:
+            _off = 0
+        _off %= len(changed)
+        changed = changed[_off:] + changed[:_off]
+        try:
+            with open(os.path.join(OUT_DIR, ".rotate_offset"), "w") as _fh:
+                _fh.write(str((_off + MAX_VIDEOS_PER_CYCLE) % len(changed)))
+        except Exception:
+            pass
+    budget = [MAX_VIDEOS_PER_CYCLE]
+    for channel, calls, fp in changed:
+        try:
+            # Pass 1: overview first (with video, budget permitting).
+            _n, vs, r, f = await build_channel(
+                ns, channel, calls, views=[("overview", 0)], budget=budget)
+            video_seconds += vs
+            videos += r
+            videos_failed += f
+            # Pass 2: period/top views (text always, video only while
+            # budget remains; deferred views keep old video + video_failed).
+            _n, vs, r, f = await build_channel(
+                ns, channel, calls,
+                views=[v for v in VIEWS if v != ("overview", 0)],
+                budget=budget)
+            video_seconds += vs
+            videos += r
+            videos_failed += f
+            # Stamp fingerprint ONLY if no view video failed; otherwise
+            # the next cycle retries the video (see fingerprint-match
+            # path above). Text is still rebuilt and served meanwhile.
+            any_failed = False
+            for kind, days in VIEWS:
+                m = _read_meta(channel, kind, days) or {}
+                if m.get("video_failed"):
+                    any_failed = True
+                    break
+            if not any_failed:
+                for kind, days in VIEWS:
+                    mp = os.path.join(_view_dir(channel, kind, days), "meta.json")
+                    try:
+                        with open(mp, encoding="utf-8") as fh:
+                            m = json.load(fh)
+                        m["fingerprint"] = fp
+                        _write(mp, json.dumps(m, indent=2))
+                    except Exception:
+                        pass
             rebuilt += 1
-            log.info("record rebuilt @%s (fp %s, video %.1fs)",
-                     channel, fp, vs)
+            log.info("record rebuilt @%s (fp %s, video %.1fs, failed=%s)",
+                     channel, fp, video_seconds, any_failed)
         except Exception as e:
             log.warning("build @%s failed: %s", channel, e)
+        gc.collect()
+    # Channels whose overview video is still missing (after this cycle).
+    channels_missing_video = 0
+    for channel in channels:
+        m = _read_meta(channel, "overview", 0) or {}
+        if not m.get("has_video"):
+            channels_missing_video += 1
     status = {"ok": True, "ts": datetime.utcnow().isoformat() + "Z",
               "channels": len(channels), "rebuilt": rebuilt,
               "videos_rendered": videos,
+              "videos_failed": videos_failed,
+              "channels_missing_video": channels_missing_video,
               "video_seconds": round(video_seconds, 1),
               "seconds": round(time.time() - t0, 1)}
     _write(os.path.join(OUT_DIR, "status.json"), json.dumps(status, indent=2))
@@ -351,6 +556,13 @@ async def main_loop():
             await cycle()
         except Exception as e:
             log.error("cycle error: %s: %s", type(e).__name__, e)
+        # DEC05: exit cleanly once RSS passes the cap so systemd restarts
+        # us fresh (cache keeps serving during the ~10s restart).
+        _rss = _self_rss_mb()
+        if _rss >= RECORDBOT_MAX_RSS_MB:
+            log.info("recordbot RSS %.0fMB >= cap %dMB — exiting for fresh restart",
+                     _rss, RECORDBOT_MAX_RSS_MB)
+            return
         await asyncio.sleep(REFRESH_SECONDS)
 
 
